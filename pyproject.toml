@@ -11,10 +11,8 @@ dependencies = [
 [tool.flet]
 org = "com.Xiang"
 product = "EnglishReader"
-company = "Personal"cd D:\python_work\EnglishReader
-git --version
-git config --global user.name "cunasbyndon-byte"
-git config --global user.email "cunasbyndon@gmail.com"
+company = "Personal"
+
 
 
 [tool.flet.app]
