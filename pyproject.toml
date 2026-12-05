@@ -1,0 +1,24 @@
+[project]
+name = "english-reader"
+version = "1.0.0"
+description = "iOS 英文名著阅读与点词生词本 APP"
+requires-python = ">=3.11"
+dependencies = [
+    "flet>=1.0.0",
+    "pypdf>=5.0.0",
+]
+
+[tool.flet]
+org = "com.Xiang"
+product = "EnglishReader"
+company = "Personal"cd D:\python_work\EnglishReader
+git --version
+git config --global user.name "cunasbyndon-byte"
+git config --global user.email "cunasbyndon@gmail.com"
+
+
+[tool.flet.app]
+path = "src"
+
+[tool.flet.ios]
+bundle_id = "com.Xiang.englishreader"
