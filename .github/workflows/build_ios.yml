@@ -17,17 +17,22 @@ jobs:
 
       - uses: subosito/flutter-action@v2
         with:
+          flutter-version: "3.47.9"
           channel: "stable"
 
       - name: Install Flet
-        run: pip install "flet[all]>=1.0.0"
+        run: pip install "flet[all]==1.1.4"
 
       - name: Build unsigned iOS archive
-        run: flet build ipa --flutter-build-args=--no-codesign -v
+        run: printf "y\ny\ny\n" | flet build ipa --flutter-build-args=--no-codesign -v
 
       - name: Package unsigned IPA
         run: |
           APP_PATH=$(find build -type d -path "*/Products/Applications/*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "Error: .app bundle not found in build directory"
+            exit 1
+          fi
           mkdir -p output/Payload
           cp -R "$APP_PATH" output/Payload/
           cd output && zip -r EnglishReader.ipa Payload
