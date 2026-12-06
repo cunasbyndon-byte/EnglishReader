@@ -4,8 +4,9 @@ version = "1.0.0"
 description = "iOS 英文名著阅读与点词生词本 APP"
 requires-python = ">=3.11"
 dependencies = [
-    "flet>=1.0.0",
-    "pypdf>=5.0.0",
+    "flet",
+    "flet-audio",
+    "pypdf",
 ]
 
 [tool.flet]

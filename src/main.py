@@ -1,851 +1,1209 @@
-import asyncio
-import json
 import os
 import re
-import shutil
+import json
 import sqlite3
+import shutil
+import threading
+import urllib.parse
 import urllib.request
-from datetime import datetime
+from collections import Counter
 from pathlib import Path
+from datetime import datetime
 
 import flet as ft
 from pypdf import PdfReader
 
-# 路径管理：只读资源随包读取，用户数据与导入的 PDF 写入应用持久化目录
-SRC_DIR = Path(__file__).resolve().parent
-DICT_DB_PATH = SRC_DIR / "assets" / "dict.db"
+
+# =============================================================================
+# 1. 路径与数据库初始化（兼容 Windows 本地调试与 iOS 沙盒持久化）
+# =============================================================================
+BASE_DIR = Path(__file__).resolve().parent
+ASSETS_DIR = BASE_DIR / "assets"
+DICT_DB_PATH = ASSETS_DIR / "dict.db"
 
 STORAGE_ROOT = Path(
-    os.getenv("FLET_APP_STORAGE_DATA") or (SRC_DIR.parent / ".local_data")
+    os.environ.get("FLET_APP_STORAGE_DATA", str(BASE_DIR.parent / ".local_data"))
 )
+STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
+VOCAB_DB_PATH = STORAGE_ROOT / "vocab.db"
 BOOKS_DIR = STORAGE_ROOT / "books"
-USER_DB_PATH = STORAGE_ROOT / "vocab.db"
 BOOKS_DIR.mkdir(parents=True, exist_ok=True)
 
 
-# ==================== 1. 本地数据库（书架 & 个人单词本） ====================
-
-class UserStorage:
-    def __init__(self, db_path: Path):
-        self.db_path = db_path
-        self._init_db()
-
-    def _conn(self):
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        return conn
-
-    def _init_db(self):
-        with self._conn() as conn:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS books (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    title TEXT NOT NULL,
-                    file_path TEXT UNIQUE NOT NULL,
-                    total_pages INTEGER NOT NULL,
-                    current_page INTEGER DEFAULT 0,
-                    updated_at TEXT NOT NULL
-                )
-            """)
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS user_vocab (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    word TEXT UNIQUE NOT NULL,
-                    lemma TEXT,
-                    phonetic TEXT,
-                    translation TEXT,
-                    definition TEXT,
-                    book_title TEXT,
-                    sentence TEXT,
-                    created_at TEXT NOT NULL
-                )
-            """)
-
-    def add_book(self, title: str, file_path: str, total_pages: int):
-        now = datetime.now().strftime("%Y-%m-%d %H:%M")
-        with self._conn() as conn:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO books
-                (title, file_path, total_pages, current_page, updated_at)
-                VALUES (
-                    ?, ?, ?,
-                    COALESCE((SELECT current_page FROM books WHERE file_path = ?), 0),
-                    ?
-                )
-                """,
-                (title, file_path, total_pages, file_path, now),
+def init_vocab_db() -> None:
+    with sqlite3.connect(VOCAB_DB_PATH) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS books (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                file_path TEXT NOT NULL DEFAULT '',
+                total_pages INTEGER NOT NULL DEFAULT 0,
+                current_page INTEGER NOT NULL DEFAULT 0,
+                pages_json TEXT NOT NULL DEFAULT '[]',
+                added_at TEXT NOT NULL DEFAULT ''
             )
-
-    def list_books(self):
-        with self._conn() as conn:
-            rows = conn.execute(
-                "SELECT * FROM books ORDER BY updated_at DESC"
-            ).fetchall()
-            return [dict(r) for r in rows]
-
-    def get_book(self, book_id: int):
-        with self._conn() as conn:
-            row = conn.execute(
-                "SELECT * FROM books WHERE id = ?", (book_id,)
-            ).fetchone()
-            return dict(row) if row else None
-
-    def update_page(self, book_id: int, page_idx: int):
-        now = datetime.now().strftime("%Y-%m-%d %H:%M")
-        with self._conn() as conn:
-            conn.execute(
-                "UPDATE books SET current_page = ?, updated_at = ? WHERE id = ?",
-                (page_idx, now, book_id),
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS vocab (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                word TEXT NOT NULL UNIQUE,
+                phonetic TEXT DEFAULT '',
+                translation TEXT DEFAULT '',
+                definition TEXT DEFAULT '',
+                context TEXT DEFAULT '',
+                added_at TEXT NOT NULL DEFAULT ''
             )
+            """
+        )
+        conn.commit()
 
-    def delete_book(self, book_id: int):
-        book = self.get_book(book_id)
-        if not book:
-            return
-        with self._conn() as conn:
-            conn.execute("DELETE FROM books WHERE id = ?", (book_id,))
+
+# =============================================================================
+# 2. 句子提取辅助（避免把 Mr. / Mrs. 等缩写误判为句号）
+# =============================================================================
+ABBREVS = {
+    "mr.", "mrs.", "ms.", "dr.", "st.", "prof.",
+    "jr.", "sr.", "no.", "vs.", "etc.", "rev.", "capt.", "col.",
+}
+
+
+def _is_sentence_end(token: str) -> bool:
+    stripped = token.rstrip("'\"”’)]}")
+    if not stripped or stripped[-1] not in ".!?":
+        return False
+    if stripped.lower() in ABBREVS:
+        return False
+    if len(stripped) == 2 and stripped[0].isupper() and stripped[1] == ".":
+        return False
+    return True
+
+
+def extract_current_sentence(para_text: str, tok_idx: int) -> str:
+    """根据点击的词索引，精准截取所在的完整英文句子"""
+    tokens = para_text.split(" ")
+    if not tokens:
+        return ""
+    tok_idx = max(0, min(tok_idx, len(tokens) - 1))
+
+    start = tok_idx
+    while start > 0 and not _is_sentence_end(tokens[start - 1]):
+        start -= 1
+
+    end = tok_idx
+    while end < len(tokens) - 1 and not _is_sentence_end(tokens[end]):
+        end += 1
+
+    return " ".join(tokens[start : end + 1]).strip()
+
+
+# =============================================================================
+# 3. PDF 清洗提取：过滤页眉页脚 + 还原自然段 + 拼接断词 + 空白页兜底
+# =============================================================================
+def extract_clean_pdf_pages(
+    pdf_path: str,
+    top_margin_ratio: float = 0.12,
+    bottom_margin_ratio: float = 0.12,
+) -> list[str]:
+    reader = PdfReader(pdf_path)
+    raw_pages: list[list[str]] = []
+
+    for page in reader.pages:
+        box = page.mediabox
+        page_bottom = float(box.bottom)
+        page_height = float(box.top) - page_bottom
+        if page_height <= 0:
+            raw_pages.append([])
+            continue
+
+        # 收集正文区域内的文本碎片: (x, y, text, eff_font_size)
+        raw_frags: list[tuple[float, float, str, float]] = []
+
+        def visitor_body(text, cm, tm, font_dict, font_size):
+            if not text or not text.strip():
+                return
+            x = cm[0] * tm[4] + cm[2] * tm[5] + cm[4]
+            y = cm[1] * tm[4] + cm[3] * tm[5] + cm[5]
+            rel_y = (y - page_bottom) / page_height
+            if bottom_margin_ratio <= rel_y <= (1.0 - top_margin_ratio):
+                scale_y = abs(tm[3]) if tm[3] != 0 else 1.0
+                eff_size = abs((font_size or 10.0) * scale_y)
+                raw_frags.append((x, y, text, eff_size))
+
         try:
-            Path(book["file_path"]).unlink(missing_ok=True)
-        except OSError:
-            pass
+            page.extract_text(visitor_text=visitor_body)
+        except Exception:
+            raw_frags = []
 
-    def is_word_saved(self, word: str) -> bool:
-        with self._conn() as conn:
-            row = conn.execute(
-                "SELECT 1 FROM user_vocab WHERE word = ?", (word.lower(),)
-            ).fetchone()
-            return row is not None
+        if not raw_frags:
+            fallback = (page.extract_text() or "").strip()
+            raw_pages.append([fallback] if fallback else [])
+            continue
 
-    def save_word(self, item: dict):
-        now = datetime.now().strftime("%Y-%m-%d %H:%M")
-        with self._conn() as conn:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO user_vocab
-                (word, lemma, phonetic, translation, definition, book_title, sentence, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    item["word"].lower(),
-                    item.get("lemma", ""),
-                    item.get("phonetic", ""),
-                    item.get("translation", ""),
-                    item.get("definition", ""),
-                    item.get("book_title", ""),
-                    item.get("sentence", ""),
-                    now,
-                ),
-            )
+        # 估算本页正文常见字号，用于识别首字下沉（Drop Cap）
+        sizes = sorted(f[3] for f in raw_frags if f[3] > 0)
+        body_size = sizes[len(sizes) // 2] if sizes else 10.0
 
-    def remove_word(self, word: str):
-        with self._conn() as conn:
-            conn.execute("DELETE FROM user_vocab WHERE word = ?", (word.lower(),))
-
-    def list_vocab(self, keyword: str = ""):
-        kw = keyword.strip().lower()
-        with self._conn() as conn:
-            if not kw:
-                rows = conn.execute(
-                    "SELECT * FROM user_vocab ORDER BY id DESC"
-                ).fetchall()
+        drop_caps: list[tuple[float, float, str, float]] = []
+        fragments: list[tuple[float, float, str]] = []
+        for x, y, text, sz in raw_frags:
+            stripped = text.strip()
+            # 单个大写字母且字号明显大于正文（>= 1.45倍），判定为首字下沉
+            if len(stripped) == 1 and stripped.isupper() and sz >= body_size * 1.45:
+                drop_caps.append((x, y, stripped, sz))
             else:
-                like = f"%{kw}%"
-                rows = conn.execute(
-                    """
-                    SELECT * FROM user_vocab
-                    WHERE lower(word) LIKE ?
-                       OR lower(translation) LIKE ?
-                       OR lower(book_title) LIKE ?
-                    ORDER BY id DESC
-                    """,
-                    (like, like, like),
-                ).fetchall()
-            return [dict(r) for r in rows]
+                fragments.append((x, y, text))
 
+        # 按 Y 从上到下、X 从左到右聚合成行
+        fragments.sort(key=lambda item: (-round(item[1] / 3.0), item[0]))
+        lines: list[tuple[float, float, str]] = []
+        for x, y, text in fragments:
+            if lines and abs(lines[-1][1] - y) <= 3.5:
+                prev_x, prev_y, prev_text = lines[-1]
+                sep = "" if (prev_text.endswith(" ") or text.startswith(" ")) else " "
+                lines[-1] = (prev_x, prev_y, prev_text + sep + text)
+            else:
+                lines.append((x, y, text.strip()))
 
-# ==================== 2. 离线全义词典 & 词形还原引擎 ====================
+        # 将首字下沉字母归位拼回其右侧最上方那一行的开头（不删除任何字母）
+        for dx, dy, letter, dsize in drop_caps:
+            target_idx = None
+            for i, (lx, ly, ltext) in enumerate(lines):
+                if (dy - 4.0) <= ly <= (dy + dsize * 1.3) and lx >= (dx - 2.0):
+                    target_idx = i
+                    break  # lines 已按从上到下排序，第一个命中的就是首行
+            if target_idx is not None:
+                lx, ly, ltext = lines[target_idx]
+                lines[target_idx] = (dx, ly, letter + ltext)
+            else:
+                # 若未找到匹配行，按原坐标保留，确保不丢字
+                lines.append((dx, dy, letter))
+                lines.sort(key=lambda item: (-item[1], item[0]))
 
+        xs = sorted(line[0] for line in lines if line[2])
+        body_left_x = xs[max(0, int(len(xs) * 0.15))] if xs else 0.0
+
+        y_gaps = [
+            lines[i - 1][1] - lines[i][1]
+            for i in range(1, len(lines))
+            if 4 < (lines[i - 1][1] - lines[i][1]) < 40
+        ]
+        typical_gap = sorted(y_gaps)[len(y_gaps) // 2] if y_gaps else 14.0
+
+        paragraphs: list[str] = []
+        for idx, (lx, ly, ltext) in enumerate(lines):
+            ltext = re.sub(r"\s+", " ", ltext).strip()
+            if not ltext:
+                continue
+            if not paragraphs:
+                paragraphs.append(ltext)
+                continue
+
+            prev_y = lines[idx - 1][1]
+            is_indented = (lx - body_left_x) > 6.0
+            is_large_gap = (prev_y - ly) > (typical_gap * 1.35)
+
+            prev_text = paragraphs[-1].rstrip()
+            # 章节/卷标题（如 CHAPTER III, VOLUME I）强制独立成段
+            is_prev_heading = prev_text.isupper() and len(prev_text) < 40
+            prev_ended = prev_text.endswith((".", "!", "?", ":", '"', "'", "”", "’"))
+            starts_lower = bool(ltext) and ltext[0].islower()
+            is_broken_sentence = (not prev_ended) and starts_lower and (not is_prev_heading)
+
+            if is_prev_heading or ((is_indented or is_large_gap) and not is_broken_sentence):
+                paragraphs.append(ltext)
+            else:
+                if paragraphs[-1].endswith("-") and not paragraphs[-1].endswith("--"):
+                    paragraphs[-1] = paragraphs[-1][:-1] + ltext
+                else:
+                    paragraphs[-1] = paragraphs[-1] + " " + ltext
+
+        raw_pages.append(paragraphs)
+
+    # 跨页高频重复首尾行兜底清理（忽略数字页码）
+    def normalize_line(s: str) -> str:
+        return re.sub(r"\d+", "", s).strip().lower()
+
+    edge_counter = Counter()
+    total_pages = max(1, len(raw_pages))
+    for paras in raw_pages:
+        if not paras:
+            continue
+        if len(paras[0]) < 80:
+            edge_counter[normalize_line(paras[0])] += 1
+        if len(paras) > 1 and len(paras[-1]) < 80:
+            edge_counter[normalize_line(paras[-1])] += 1
+
+    repeated_edges = {
+        norm
+        for norm, cnt in edge_counter.items()
+        if norm and cnt >= max(3, int(total_pages * 0.25))
+    }
+
+    cleaned_pages: list[str] = []
+    for idx, paras in enumerate(raw_pages):
+        if paras and normalize_line(paras[0]) in repeated_edges:
+            paras = paras[1:]
+        if paras and normalize_line(paras[-1]) in repeated_edges:
+            paras = paras[:-1]
+
+        page_str = "\n\n".join(paras).strip()
+
+        if len(page_str) < 20:
+            raw_text = (reader.pages[idx].extract_text() or "").strip()
+            if raw_text:
+                raw_lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+                if raw_lines and normalize_line(raw_lines[0]) in repeated_edges:
+                    raw_lines = raw_lines[1:]
+                if raw_lines and normalize_line(raw_lines[-1]) in repeated_edges:
+                    raw_lines = raw_lines[:-1]
+                page_str = "\n\n".join(raw_lines)
+
+        cleaned_pages.append(page_str)
+
+    return cleaned_pages
+
+# =============================================================================
+# 4. 词典与翻译引擎：离线 ECDICT + 词形还原 + 短语/专有名词/整句在线兜底
+# =============================================================================
 class DictionaryEngine:
     def __init__(self, db_path: Path):
         self.db_path = db_path
+        self.has_offline = db_path.exists()
 
-    def has_offline_db(self) -> bool:
-        return self.db_path.exists()
-
-    def _open_readonly(self):
-        # iOS 打包资源目录为只读，必须使用 immutable 只读 URI 避免 SQLite 创建临时 journal 报错
-        uri = f"{self.db_path.as_uri()}?mode=ro&immutable=1"
-        conn = sqlite3.connect(uri, uri=True)
-        conn.row_factory = sqlite3.Row
-        return conn
-
-    def _query_exact(self, conn, w: str):
-        row = conn.execute(
-            "SELECT word, phonetic, definition, translation, exchange "
-            "FROM dictionary WHERE word = ? LIMIT 1",
-            (w,),
-        ).fetchone()
-        return dict(row) if row else None
-
-    @staticmethod
-    def _parse_lemma(exchange: str):
-        if not exchange:
+    def _query_offline_exact(self, term: str) -> dict | None:
+        if not self.has_offline:
             return None
-        for part in exchange.split("/"):
-            if part.startswith("0:"):
-                return part[2:].strip().lower()
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cur = conn.execute(
+                    "SELECT word, phonetic, definition, translation FROM stardict "
+                    "WHERE LOWER(word) = LOWER(?) LIMIT 1",
+                    (term,),
+                )
+                row = cur.fetchone()
+                if row:
+                    return {
+                        "word": row[0],
+                        "phonetic": (row[1] or "").strip(),
+                        "definition": (row[2] or "").strip(),
+                        "translation": (row[3] or "").strip(),
+                        "source": "离线词典",
+                    }
+        except Exception:
+            pass
         return None
 
-    @staticmethod
-    def _guess_candidates(w: str):
-        cands = []
-        if len(w) <= 3:
-            return cands
-        if w.endswith(("ies", "ied")):
+    def _generate_lemma_candidates(self, word: str) -> list[str]:
+        w = word.lower().strip()
+        cands = [w]
+        if w.endswith("ies") and len(w) > 4:
             cands.append(w[:-3] + "y")
-        if w.endswith("es"):
+        if w.endswith("ied") and len(w) > 4:
+            cands.append(w[:-3] + "y")
+        if w.endswith("es") and len(w) > 3:
             cands.append(w[:-2])
-        if w.endswith("s") and not w.endswith("ss"):
+        if w.endswith("s") and len(w) > 2:
             cands.append(w[:-1])
-        if w.endswith("ed"):
-            cands.extend([w[:-2], w[:-1]])
-            if len(w) > 4 and w[-3] == w[-4]:
-                cands.append(w[:-3])
-        if w.endswith("ing"):
-            cands.extend([w[:-3], w[:-3] + "e"])
-            if len(w) > 5 and w[-4] == w[-5]:
-                cands.append(w[:-4])
-        if w.endswith("ly"):
+        if w.endswith("ed") and len(w) > 3:
             cands.append(w[:-2])
-        return cands
+            cands.append(w[:-1])
+        if w.endswith("ing") and len(w) > 4:
+            cands.append(w[:-3])
+            cands.append(w[:-3] + "e")
+        if w.endswith("ly") and len(w) > 4:
+            cands.append(w[:-2])
+        return list(dict.fromkeys(cands))
 
-    def lookup(self, raw_word: str):
-        clean = re.sub(r"^[^A-Za-z]+|[^A-Za-z]+$", "", raw_word).lower()
-        if not clean:
-            return None
-        if self.has_offline_db():
-            return self._lookup_offline(clean)
-        return self._lookup_online_fallback(clean)
+    def _query_online_fallback(self, term: str, is_proper_noun: bool = False) -> dict:
+        phonetic = ""
+        definition = ""
+        translation = ""
 
-    def _lookup_offline(self, w: str):
-        conn = self._open_readonly()
+        # 1) 翻译接口：支持多词短语、生僻词与地名/人名
         try:
-            hit = self._query_exact(conn, w)
-            lemma_hit = None
-            if hit:
-                lemma = self._parse_lemma(hit.get("exchange", ""))
-                if lemma and lemma != w:
-                    lemma_hit = self._query_exact(conn, lemma)
-            else:
-                for cand in self._guess_candidates(w):
-                    found = self._query_exact(conn, cand)
-                    if found:
-                        lemma_hit = found
-                        break
-
-            if not hit and not lemma_hit:
-                return {
-                    "word": w,
-                    "lemma": "",
-                    "phonetic": "",
-                    "translation": "本地词典未收录该词条",
-                    "definition": "",
-                }
-
-            main = hit or lemma_hit
-            trans_parts, def_parts = [], []
-            if hit and hit.get("translation"):
-                trans_parts.append(hit["translation"].replace("\\n", "\n"))
-            if lemma_hit and lemma_hit.get("translation"):
-                tr = lemma_hit["translation"].replace("\\n", "\n")
-                if tr not in trans_parts:
-                    trans_parts.append(f"【原型 {lemma_hit['word']}】\n{tr}")
-
-            if hit and hit.get("definition"):
-                def_parts.append(hit["definition"].replace("\\n", "\n"))
-            if lemma_hit and lemma_hit.get("definition"):
-                df = lemma_hit["definition"].replace("\\n", "\n")
-                if df not in def_parts:
-                    def_parts.append(f"[Base: {lemma_hit['word']}]\n{df}")
-
-            return {
-                "word": w,
-                "lemma": lemma_hit["word"] if lemma_hit else "",
-                "phonetic": (main.get("phonetic") or "").strip(),
-                "translation": "\n\n".join(trans_parts).strip(),
-                "definition": "\n\n".join(def_parts).strip(),
-            }
-        finally:
-            conn.close()
-
-    def _lookup_online_fallback(self, w: str):
-        url = f"https://api.dictionaryapi.dev/api/v2/entries/en/{w}"
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            url = (
+                "https://api.mymemory.translated.net/get?q="
+                + urllib.parse.quote(term)
+                + "&langpair=en|zh-CN"
+            )
+            req = urllib.request.Request(url, headers={"User-Agent": "EnglishReader/1.0"})
             with urllib.request.urlopen(req, timeout=5) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            entry = data[0]
-            phonetic = entry.get("phonetic", "")
-            if not phonetic:
-                for p in entry.get("phonetics", []):
-                    if p.get("text"):
-                        phonetic = p["text"]
-                        break
-            lines = []
-            for m in entry.get("meanings", []):
-                pos = m.get("partOfSpeech", "")
-                for i, d in enumerate(m.get("definitions", []), 1):
-                    lines.append(f"{i}. [{pos}] {d.get('definition', '')}")
-            return {
-                "word": w,
-                "lemma": "",
-                "phonetic": phonetic.strip("/"),
-                "translation": "（当前为在线测试模式：放入 src/assets/dict.db 后即可离线显示全部中文释义）",
-                "definition": "\n".join(lines),
-            }
+                trans = data.get("responseData", {}).get("translatedText", "")
+                if trans and trans.lower() != term.lower():
+                    translation = trans.strip()
         except Exception:
+            pass
+
+        # 2) 单词或专有名词补充音标/英文释义
+        if " " not in term:
+            try:
+                url = "https://api.dictionaryapi.dev/api/v2/entries/en/" + urllib.parse.quote(term)
+                req = urllib.request.Request(url, headers={"User-Agent": "EnglishReader/1.0"})
+                with urllib.request.urlopen(req, timeout=4) as resp:
+                    arr = json.loads(resp.read().decode("utf-8"))
+                    if isinstance(arr, list) and arr:
+                        entry = arr[0]
+                        phonetic = (entry.get("phonetic") or "").strip("/")
+                        if not phonetic:
+                            for p in entry.get("phonetics", []):
+                                if p.get("text"):
+                                    phonetic = p["text"].strip("/")
+                                    break
+                        meanings = entry.get("meanings", [])
+                        defs = []
+                        for m in meanings[:2]:
+                            pos = m.get("partOfSpeech", "")
+                            for d in m.get("definitions", [])[:1]:
+                                defs.append(f"{pos}. {d.get('definition', '')}")
+                        definition = "\n".join(defs)
+            except Exception:
+                pass
+
+        # 3) 专有名词/地名背景简介（Wikipedia 摘要兜底）
+        if is_proper_noun and not definition:
+            try:
+                wiki_url = (
+                    "https://en.wikipedia.org/api/rest_v1/page/summary/"
+                    + urllib.parse.quote(term.replace(" ", "_"))
+                )
+                req = urllib.request.Request(wiki_url, headers={"User-Agent": "EnglishReader/1.0"})
+                with urllib.request.urlopen(req, timeout=4) as resp:
+                    wdata = json.loads(resp.read().decode("utf-8"))
+                    extract = (wdata.get("extract") or "").strip()
+                    if extract:
+                        definition = extract[:220] + ("..." if len(extract) > 220 else "")
+            except Exception:
+                pass
+
+        tag = "专有名词/地名" if is_proper_noun else ("短语/词组" if " " in term else "在线查词")
+        return {
+            "word": term,
+            "phonetic": phonetic,
+            "definition": definition,
+            "translation": translation or "未找到释义（请检查网络连接或确认拼写）",
+            "source": tag,
+        }
+
+    def lookup(self, raw_term: str, is_proper_noun: bool = False) -> dict:
+        term = re.sub(r"\s+", " ", raw_term).strip(" '\".,;:!?()[]{}—-")
+        if not term:
             return {
-                "word": w,
-                "lemma": "",
+                "word": raw_term,
                 "phonetic": "",
-                "translation": "未检测到 dict.db，且在线查词失败（请检查网络或先生成词典库）。",
                 "definition": "",
+                "translation": "无效词汇",
+                "source": "提示",
             }
 
+        # 优先离线精确匹配
+        res = self._query_offline_exact(term)
+        if res:
+            if " " in term:
+                res["source"] = "离线短语"
+            elif is_proper_noun:
+                res["source"] = "专有名词"
+            return res
 
-# ==================== 3. PDF 文本解析与断词修复 ====================
+        # 单词词形还原后再次离线匹配
+        if " " not in term:
+            for cand in self._generate_lemma_candidates(term):
+                res = self._query_offline_exact(cand)
+                if res:
+                    res["word"] = f"{term} ({res['word']})" if cand != term.lower() else res["word"]
+                    return res
 
-class PDFEngine:
-    def __init__(self):
-        self._cache_path = None
-        self._reader = None
+        # 离线未命中走在线兜底
+        return self._query_online_fallback(term, is_proper_noun=is_proper_noun)
 
-    def _get_reader(self, file_path: str) -> PdfReader:
-        if self._cache_path != file_path or self._reader is None:
-            self._reader = PdfReader(file_path)
-            self._cache_path = file_path
-        return self._reader
-
-    def get_page_count(self, file_path: str) -> int:
-        return len(self._get_reader(file_path).pages)
-
-    def extract_paragraphs(self, file_path: str, page_idx: int):
-        reader = self._get_reader(file_path)
-        if page_idx < 0 or page_idx >= len(reader.pages):
-            return []
-        raw = reader.pages[page_idx].extract_text() or ""
-        if not raw.strip():
-            return []
-        # 修复英文名著常见行尾连字符断词 (unfor-\ntunate -> unfortunate)
-        text = re.sub(r"-\s*\r?\n\s*", "", raw)
-        text = text.replace("\r\n", "\n").replace("\r", "\n")
-        blocks = re.split(r"\n{2,}", text)
-        return [re.sub(r"\s*\n\s*", " ", b).strip() for b in blocks if b.strip()]
-
-
-def extract_sentence(paragraph: str, word: str) -> str:
-    sents = re.findall(r"[^.!?]+[.!?]*", paragraph) or [paragraph]
-    target = word.lower()
-    for s in sents:
-        if target in s.lower():
-            return s.strip()[:260]
-    return paragraph.strip()[:220]
-
-
-# ==================== 4. Flet 1.x 移动端界面 ====================
-
-TOKEN_RE = re.compile(r"([A-Za-z]+(?:['’-][A-Za-z]+)*)|([^A-Za-z]+)")
+    def translate_sentence(self, sentence: str) -> str:
+        clean = re.sub(r"\s+", " ", sentence).strip()
+        if not clean:
+            return ""
+        query_text = clean[:450]
+        try:
+            url = (
+                "https://api.mymemory.translated.net/get?q="
+                + urllib.parse.quote(query_text)
+                + "&langpair=en|zh-CN"
+            )
+            req = urllib.request.Request(url, headers={"User-Agent": "EnglishReader/1.0"})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                trans = (data.get("responseData", {}).get("translatedText") or "").strip()
+                if trans:
+                    return trans
+        except Exception:
+            pass
+        return "（当前离线或网络超时，暂无法获取整句翻译）"
 
 
-async def main(page: ft.Page):
+# =============================================================================
+# 5. 主应用界面（完整适配 Flet 1.1.4）
+# =============================================================================
+def main(page: ft.Page):
+    init_vocab_db()
+    dict_engine = DictionaryEngine(DICT_DB_PATH)
+
     page.title = "EnglishReader"
-    page.bgcolor = "#F8F5EE"
-    page.padding = 0
     page.theme_mode = ft.ThemeMode.LIGHT
+    page.bgcolor = "#F7F4EB"  # 护眼米白纸张背景
+    page.padding = 0
+    page.window.width = 410
+    page.window.height = 820
 
-    # 在 PyCharm 桌面端调试时自动模拟 iPhone 屏幕尺寸
-    if page.platform in (
-        ft.PagePlatform.WINDOWS,
-        ft.PagePlatform.MACOS,
-        ft.PagePlatform.LINUX,
-    ):
-        page.window.width = 410
-        page.window.height = 840
-
-    storage = UserStorage(USER_DB_PATH)
-    dictionary = DictionaryEngine(DICT_DB_PATH)
-    pdf_engine = PDFEngine()
-
-    # Flet 1.0+: FilePicker 是服务，不要加入 page.overlay
-    file_picker = ft.FilePicker()
-
+    # 状态变量
     state = {
-        "tab": 0,
-        "book": None,
-        "page_idx": 0,
-        "font_size": 18,
-        "vocab_kw": "",
+        "tab": 0,  # 0: 书架, 1: 阅读, 2: 单词本
+        "book_id": None,
+        "book_title": "",
+        "pages": [],
+        "current_page": 0,
+        "font_size": 19,
+        "phrase_mode": False,
+        "selected_tokens": [],  # [(para_idx, tok_idx, clean_word)]
     }
 
-    def toast(msg: str):
-        page.show_dialog(ft.SnackBar(content=ft.Text(msg), duration=1800))
+    # 音频播放与链接打开服务（兼容 Flet 1.x）
+    audio_player = None
+    try:
+        if hasattr(ft, "Audio"):
+            audio_player = ft.Audio(src="", autoplay=False)
+            page.overlay.append(audio_player)
+    except Exception:
+        audio_player = None
 
-    # --- 核心视图容器 ---
-    content_host = ft.Container(expand=True, padding=ft.Padding.symmetric(horizontal=14, vertical=8))
-    header_title = ft.Text("英文名著书架", size=19, weight=ft.FontWeight.BOLD, expand=True)
-    header_action = ft.Row(spacing=6)
+    url_launcher = ft.UrlLauncher() if hasattr(ft, "UrlLauncher") else None
+    if url_launcher is not None:
+        page.services.append(url_launcher)
 
-    # --- 导入 PDF 逻辑 ---
-    async def on_import_pdf(e):
-        files = await file_picker.pick_files(
-            allowed_extensions=["pdf"], allow_multiple=False
+    def play_pronunciation(text: str, accent: int = 2):
+        """accent=2 美音, accent=1 英音"""
+        clean = re.sub(r"\(.*?\)", "", text).strip()
+        if not clean:
+            return
+        tts_url = (
+                "https://dict.youdao.com/dictvoice?audio="
+                + urllib.parse.quote(clean)
+                + f"&type={accent}"
         )
-        if not files:
-            return
-        picked = files[0]
-        if not picked.path:
-            toast("无法读取文件路径")
-            return
-        src_path = Path(picked.path)
-        dest_path = BOOKS_DIR / src_path.name
-        await asyncio.to_thread(shutil.copy2, src_path, dest_path)
-        try:
-            total = await asyncio.to_thread(pdf_engine.get_page_count, str(dest_path))
-        except Exception as ex:
-            toast(f"PDF 解析失败：{ex}")
-            return
-        if total <= 0:
-            toast("该 PDF 无有效页面")
-            return
-        storage.add_book(src_path.stem, str(dest_path), total)
-        toast(f"已导入《{src_path.stem}》({total} 页)")
-        await render_books_view()
+        if audio_player is not None:
+            try:
+                audio_player.src = tts_url
+                audio_player.update()
+                audio_player.play()
+                return
+            except Exception:
+                pass
+        if url_launcher is not None:
+            page.run_task(url_launcher.launch_url, tts_url)
+        elif hasattr(page, "launch_url"):
+            page.launch_url(tts_url)
+        else:
+            import webbrowser
+            webbrowser.open(tts_url)
 
-    # --- 底部全义查词弹窗 ---
-    async def open_word_sheet(word: str, sentence: str):
-        book_title = state["book"]["title"] if state["book"] else ""
-        res = await asyncio.to_thread(dictionary.lookup, word)
-        if not res:
-            return
-        res["sentence"] = sentence
-        res["book_title"] = book_title
-        is_saved = storage.is_word_saved(res["word"])
+    def show_snack(msg: str):
+        sb = ft.SnackBar(ft.Text(msg), duration=2000)
+        if hasattr(page, "show_dialog"):
+            page.show_dialog(sb)
+        else:
+            page.overlay.append(sb)
+            sb.open = True
+            page.update()
 
-        save_btn = ft.Button(
-            content="✓ 已在单词本（移出）" if is_saved else "+ 加入单词本",
-            bgcolor=ft.Colors.GREEN_700 if is_saved else ft.Colors.BLUE_700,
-            color=ft.Colors.WHITE,
+    # -------------------------------------------------------------------------
+    # 数据库读写辅助
+    # -------------------------------------------------------------------------
+    def get_all_books():
+        with sqlite3.connect(VOCAB_DB_PATH) as conn:
+            return conn.execute(
+                "SELECT id, title, total_pages, current_page, added_at FROM books ORDER BY id DESC"
+            ).fetchall()
+
+    def load_book(book_id: int):
+        with sqlite3.connect(VOCAB_DB_PATH) as conn:
+            row = conn.execute(
+                "SELECT id, title, pages_json, current_page FROM books WHERE id = ?",
+                (book_id,),
+            ).fetchone()
+        if not row:
+            return
+        state["book_id"] = row[0]
+        state["book_title"] = row[1]
+        state["pages"] = json.loads(row[2])
+        state["current_page"] = min(row[3], max(0, len(state["pages"]) - 1))
+        state["selected_tokens"] = []
+        state["tab"] = 1
+        nav_bar.selected_index = 1
+        render_current_tab()
+
+    def save_book_progress():
+        if state["book_id"] is None:
+            return
+        with sqlite3.connect(VOCAB_DB_PATH) as conn:
+            conn.execute(
+                "UPDATE books SET current_page = ? WHERE id = ?",
+                (state["current_page"], state["book_id"]),
+            )
+            conn.commit()
+
+    def delete_book(book_id: int):
+        with sqlite3.connect(VOCAB_DB_PATH) as conn:
+            conn.execute("DELETE FROM books WHERE id = ?", (book_id,))
+            conn.commit()
+        if state["book_id"] == book_id:
+            state["book_id"] = None
+            state["pages"] = []
+        render_current_tab()
+
+    def add_to_vocab(word: str, phonetic: str, translation: str, definition: str, context: str):
+        with sqlite3.connect(VOCAB_DB_PATH) as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO vocab (word, phonetic, translation, definition, context, added_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    word,
+                    phonetic,
+                    translation,
+                    definition,
+                    context[:200],
+                    datetime.now().strftime("%Y-%m-%d %H:%M"),
+                ),
+            )
+            conn.commit()
+        show_snack(f"已加入单词本：{word}")
+
+    # -------------------------------------------------------------------------
+    # 底部查词、发音与整句异步翻译卡片
+    # -------------------------------------------------------------------------
+    def open_lookup_sheet(term: str, context_sentence: str = "", is_proper_noun: bool = False):
+        info = dict_engine.lookup(term, is_proper_noun=is_proper_noun)
+        display_word = info["word"]
+        phonetic = info["phonetic"]
+        translation = info["translation"]
+        definition = info["definition"]
+        source_tag = info["source"]
+
+        phonetic_row_controls = [
+            ft.Container(
+                on_click=lambda _: play_pronunciation(term, accent=2),
+                ink=True,
+                padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+                bgcolor="#EEF2FF",
+                border_radius=8,
+                content=ft.Row(
+                    tight=True,
+                    spacing=6,
+                    controls=[
+                        ft.Icon(ft.Icons.VOLUME_UP, size=18, color="#2563EB"),
+                        ft.Text(
+                            f"[{phonetic}]" if phonetic else "点击朗读美音",
+                            size=14 if phonetic else 13,
+                            color="#1E3A8A",
+                        ),
+                    ],
+                ),
+            ),
+            ft.TextButton(
+                "英音",
+                icon=ft.Icons.RECORD_VOICE_OVER,
+                on_click=lambda _: play_pronunciation(term, accent=1),
+            ),
+        ]
+
+        phonetic_row_controls.append(
+            ft.TextButton(
+                "英音",
+                icon=ft.Icons.RECORD_VOICE_OVER,
+                on_click=lambda _: play_pronunciation(term, accent=1),
+            )
         )
-
-        def on_toggle_save(ev):
-            nonlocal is_saved
-            if is_saved:
-                storage.remove_word(res["word"])
-                is_saved = False
-                save_btn.content = "+ 加入单词本"
-                save_btn.bgcolor = ft.Colors.BLUE_700
-                toast("已从单词本移除")
-            else:
-                storage.save_word(res)
-                is_saved = True
-                save_btn.content = "✓ 已在单词本（移出）"
-                save_btn.bgcolor = ft.Colors.GREEN_700
-                toast(f"已将 {res['word']} 加入单词本")
-            save_btn.update()
-
-        save_btn.on_click = on_toggle_save
-
-        title_text = res["word"]
-        if res.get("lemma") and res["lemma"] != res["word"]:
-            title_text = f"{res['word']}  →  {res['lemma']}"
 
         body_controls = [
             ft.Row(
                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 controls=[
-                    ft.Column(
-                        spacing=2,
+                    ft.Row(
+                        spacing=8,
                         expand=True,
+                        wrap=True,
                         controls=[
-                            ft.Text(title_text, size=22, weight=ft.FontWeight.BOLD),
                             ft.Text(
-                                f"/{res['phonetic']}/" if res.get("phonetic") else "",
-                                size=14,
-                                color=ft.Colors.GREY_600,
+                                display_word,
+                                size=21,
+                                weight=ft.FontWeight.BOLD,
+                                color="#111827",
+                            ),
+                            ft.Container(
+                                padding=ft.Padding.symmetric(horizontal=8, vertical=2),
+                                bgcolor="#E5E7EB",
+                                border_radius=6,
+                                content=ft.Text(source_tag, size=11, color="#374151"),
                             ),
                         ],
                     ),
-                    save_btn,
+                    ft.FilledButton(
+                        "+ 单词本",
+                        on_click=lambda _: add_to_vocab(
+                            display_word, phonetic, translation, definition, context_sentence
+                        ),
+                    ),
                 ],
             ),
-            ft.Divider(height=12),
-            ft.Text("全部中文释义", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.GREY_600),
-            ft.Text(res.get("translation") or "无中文释义", size=15, selectable=True),
+            ft.Row(spacing=8, controls=phonetic_row_controls),
+            ft.Divider(height=12, color="#E5E7EB"),
+            ft.Text("中文释义", size=12, weight=ft.FontWeight.BOLD, color="#6B7280"),
+            ft.Text(translation, size=15, color="#1F2937", selectable=True),
         ]
 
-        if res.get("definition"):
-            body_controls.extend([
-                ft.Divider(height=12),
-                ft.Text("英文全义", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.GREY_600),
-                ft.Text(res["definition"], size=14, color=ft.Colors.GREY_800, selectable=True),
-            ])
+        if definition:
+            body_controls.extend(
+                [
+                    ft.Text("英文释义 / 背景", size=12, weight=ft.FontWeight.BOLD, color="#6B7280"),
+                    ft.Text(definition, size=13, color="#4B5563", selectable=True),
+                ]
+            )
 
-        if sentence:
-            body_controls.extend([
-                ft.Divider(height=12),
-                ft.Text("原句上下文", size=12, weight=ft.FontWeight.BOLD, color=ft.Colors.GREY_600),
-                ft.Container(
-                    bgcolor="#F6F4EE",
-                    border_radius=8,
-                    padding=10,
-                    content=ft.Text(sentence, size=13, italic=True, color=ft.Colors.GREY_700),
-                ),
-            ])
+        sentence_trans_text = None
+        if context_sentence:
+            sentence_trans_text = ft.Text(
+                "正在翻译当前句子...",
+                size=13,
+                color="#2563EB",
+                selectable=True,
+            )
+            body_controls.extend(
+                [
+                    ft.Text("当前句子与翻译", size=12, weight=ft.FontWeight.BOLD, color="#6B7280"),
+                    ft.Container(
+                        padding=10,
+                        bgcolor="#F9FAFB",
+                        border_radius=8,
+                        content=ft.Column(
+                            spacing=6,
+                            controls=[
+                                ft.Text(
+                                    context_sentence,
+                                    size=13,
+                                    italic=True,
+                                    color="#374151",
+                                    selectable=True,
+                                ),
+                                ft.Divider(height=6, color="#E5E7EB"),
+                                sentence_trans_text,
+                            ],
+                        ),
+                    ),
+                ]
+            )
 
-        sheet = ft.BottomSheet(
-            scrollable=True,
+        bs = ft.BottomSheet(
+            bgcolor="#FFFFFF",
             show_drag_handle=True,
             content=ft.Container(
-                padding=ft.Padding.only(left=18, right=18, top=6, bottom=28),
-                content=ft.Column(spacing=8, controls=body_controls),
+                padding=ft.Padding.only(left=20, right=20, top=4, bottom=28),
+                content=ft.Column(
+                    tight=True,
+                    scroll=ft.ScrollMode.AUTO,
+                    spacing=10,
+                    controls=body_controls,
+                ),
             ),
         )
-        page.show_dialog(sheet)
+        if hasattr(page, "show_dialog"):
+            page.show_dialog(bs)
+        else:
+            page.overlay.append(bs)
+            bs.open = True
+            page.update()
 
-    # --- 视图 1：书架 ---
-    async def render_books_view():
-        state["tab"] = 0
-        nav_bar.selected_index = 0
-        header_title.value = "英文名著书架"
-        header_action.controls = [
-            ft.Button(
-                content="+ 导入 PDF",
-                bgcolor=ft.Colors.BLUE_700,
-                color=ft.Colors.WHITE,
-                on_click=on_import_pdf,
+        # 弹窗打开后在后台线程请求整句翻译，避免界面卡顿
+        if context_sentence and sentence_trans_text is not None:
+            def _fetch_sentence_trans():
+                translated = dict_engine.translate_sentence(context_sentence)
+                sentence_trans_text.value = translated
+                sentence_trans_text.color = "#1F2937"
+                try:
+                    page.update()
+                except Exception:
+                    pass
+
+            threading.Thread(target=_fetch_sentence_trans, daemon=True).start()
+
+    # -------------------------------------------------------------------------
+    # 导入 PDF 处理（适配 Flet 1.x FilePicker 服务）
+    # -------------------------------------------------------------------------
+    file_picker = ft.FilePicker()
+    page.services.append(file_picker)
+
+    async def handle_pick_pdf(e):
+        files = await file_picker.pick_files(allowed_extensions=["pdf"])
+        if not files:
+            return
+        src_path = files[0].path
+        if not src_path:
+            show_snack("未能获取文件路径，请重试")
+            return
+        file_name = Path(src_path).stem
+        dst_path = BOOKS_DIR / f"{int(datetime.now().timestamp())}_{Path(src_path).name}"
+        try:
+            show_snack("正在清洗页眉页脚并解析段落，请稍候...")
+            shutil.copy2(src_path, dst_path)
+            pages = extract_clean_pdf_pages(str(dst_path))
+            if not pages:
+                show_snack("未提取到文字（可能是扫描版图片 PDF）")
+                return
+            with sqlite3.connect(VOCAB_DB_PATH) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO books (title, file_path, total_pages, current_page, pages_json, added_at)
+                    VALUES (?, ?, ?, 0, ?, ?)
+                    """,
+                    (
+                        file_name,
+                        str(dst_path),
+                        len(pages),
+                        json.dumps(pages, ensure_ascii=False),
+                        datetime.now().strftime("%Y-%m-%d"),
+                    ),
+                )
+                conn.commit()
+            show_snack(f"导入成功：{file_name}（共 {len(pages)} 页）")
+            render_current_tab()
+        except Exception as ex:
+            show_snack(f"导入失败：{ex}")
+
+    # -------------------------------------------------------------------------
+    # 视图 1：书架
+    # -------------------------------------------------------------------------
+    def build_shelf_view() -> ft.Control:
+        books = get_all_books()
+        items = []
+        if not dict_engine.has_offline:
+            items.append(
+                ft.Container(
+                    padding=12,
+                    bgcolor="#FEF3C7",
+                    border_radius=10,
+                    content=ft.Text(
+                        "提示：未检测到 src/assets/dict.db，当前将使用在线查词兜底。",
+                        size=12,
+                        color="#92400E",
+                    ),
+                )
             )
-        ]
 
-        books = storage.list_books()
         if not books:
-            content_host.content = ft.Container(
-                alignment=ft.Alignment(0, 0),
-                padding=32,
-                content=ft.Text(
-                    "书架为空。\n点击右上角「+ 导入 PDF」，选择英文名著开始阅读。",
-                    text_align=ft.TextAlign.CENTER,
-                    color=ft.Colors.GREY_600,
-                    size=15,
-                ),
+            items.append(
+                ft.Container(
+                    padding=40,
+                    alignment=ft.Alignment.CENTER,
+                    content=ft.Text(
+                        "书架为空，点击右上角「+ 导入 PDF」添加英文名著。",
+                        size=14,
+                        color="#6B7280",
+                    ),
+                )
             )
         else:
-            cards = []
-            for b in books:
-                async def on_open(ev, book_id=b["id"]):
-                    book = storage.get_book(book_id)
-                    if not book or not Path(book["file_path"]).exists():
-                        toast("PDF 文件不存在，请重新导入")
-                        return
-                    state["book"] = book
-                    state["page_idx"] = book["current_page"]
-                    await render_reader_view()
-
-                async def on_delete(ev, book_id=b["id"]):
-                    storage.delete_book(book_id)
-                    if state["book"] and state["book"]["id"] == book_id:
-                        state["book"] = None
-                    toast("已删除书籍")
-                    await render_books_view()
-
-                cards.append(
-                    ft.Container(
-                        bgcolor=ft.Colors.WHITE,
-                        border=ft.Border.all(1, "#E5E0D5"),
-                        border_radius=12,
-                        padding=14,
-                        on_click=on_open,
-                        content=ft.Row(
-                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                            controls=[
-                                ft.Column(
-                                    spacing=4,
-                                    expand=True,
-                                    controls=[
-                                        ft.Text(b["title"], size=16, weight=ft.FontWeight.W_600),
-                                        ft.Text(
-                                            f"第 {b['current_page'] + 1} / {b['total_pages']} 页 · {b['updated_at']}",
-                                            size=12,
-                                            color=ft.Colors.GREY_600,
-                                        ),
-                                    ],
-                                ),
-                                ft.IconButton(
-                                    icon=ft.Icons.DELETE_OUTLINE,
-                                    icon_color=ft.Colors.RED_600,
-                                    on_click=on_delete,
-                                ),
-                            ],
+            for bid, title, total_p, cur_p, added_at in books:
+                items.append(
+                    ft.Card(
+                        bgcolor="#FFFFFF",
+                        elevation=1,
+                        content=ft.ListTile(
+                            leading=ft.Icon(ft.Icons.MENU_BOOK, color="#2563EB"),
+                            title=ft.Text(title, weight=ft.FontWeight.W_600, max_lines=2),
+                            subtitle=ft.Text(f"第 {cur_p + 1} / {total_p} 页 · 导入于 {added_at}", size=12),
+                            trailing=ft.IconButton(
+                                ft.Icons.DELETE_OUTLINE,
+                                icon_color="#9CA3AF",
+                                on_click=lambda _, b=bid: delete_book(b),
+                            ),
+                            on_click=lambda _, b=bid: load_book(b),
                         ),
                     )
                 )
-            content_host.content = ft.ListView(expand=True, spacing=10, controls=cards)
-        page.update()
 
-    # --- 视图 2：阅读与点词 ---
-    async def render_reader_view():
-        state["tab"] = 1
-        nav_bar.selected_index = 1
-        book = state["book"]
-        header_action.controls = []
-
-        if not book:
-            header_title.value = "阅读"
-            content_host.content = ft.Container(
-                alignment=ft.Alignment(0, 0),
-                padding=32,
-                content=ft.Text("请先从书架打开一本英文名著 PDF。", color=ft.Colors.GREY_600),
-            )
-            page.update()
-            return
-
-        header_title.value = book["title"]
-        page_idx = state["page_idx"]
-        total_pages = book["total_pages"]
-
-        async def change_font(delta: int):
-            state["font_size"] = max(14, min(28, state["font_size"] + delta))
-            await render_reader_view()
-
-        async def turn_page(delta: int):
-            nxt = state["page_idx"] + delta
-            if nxt < 0 or nxt >= total_pages:
-                toast("已经是第一页" if delta < 0 else "已经是最后一页")
-                return
-            state["page_idx"] = nxt
-            storage.update_page(book["id"], nxt)
-            await render_reader_view()
-
-        header_action.controls = [
-            ft.OutlinedButton(content="A-", on_click=lambda e: page.run_task(change_font, -2)),
-            ft.OutlinedButton(content="A+", on_click=lambda e: page.run_task(change_font, 2)),
-        ]
-
-        paragraphs = await asyncio.to_thread(
-            pdf_engine.extract_paragraphs, book["file_path"], page_idx
+        return ft.Column(
+            expand=True,
+            controls=[
+                ft.Container(
+                    padding=ft.Padding.only(left=16, right=16, top=52, bottom=12),
+                    bgcolor="#FFFFFF",
+                    border=ft.Border.only(bottom=ft.BorderSide(1, "#E5E7EB")),
+                    content=ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        controls=[
+                            ft.Text("我的书架", size=20, weight=ft.FontWeight.BOLD),
+                            ft.FilledButton(
+                                "+ 导入 PDF",
+                                on_click=handle_pick_pdf,
+                            ),
+                        ],
+                    ),
+                ),
+                ft.ListView(expand=True, padding=16, spacing=10, controls=items),
+            ],
         )
 
+    # -------------------------------------------------------------------------
+    # 视图 2：阅读器（护眼衬线排版 + 单词/短语双模式）
+    # -------------------------------------------------------------------------
+    def handle_word_tap(para_idx: int, tok_idx: int, raw_token: str, para_text: str):
+        clean_word = raw_token.strip(" '\".,;:!?()[]{}—-")
+        if not clean_word:
+            return
+
+        # 判断是否像句中专有名词/地名（首字母大写且不在句首）
+        is_proper = clean_word[0].isupper() and tok_idx > 0
+
+        if not state["phrase_mode"]:
+            cur_sentence = extract_current_sentence(para_text, tok_idx)
+            open_lookup_sheet(clean_word, context_sentence=cur_sentence, is_proper_noun=is_proper)
+            return
+
+        # 短语选词模式：点选多个单词组成词组，最多选 6 个词
+        sel = state["selected_tokens"]
+        if sel and sel[0][0] != para_idx:
+            sel.clear()
+
+        if any(p == para_idx and t == tok_idx for p, t, _ in sel):
+            state["selected_tokens"] = [x for x in sel if not (x[0] == para_idx and x[1] == tok_idx)]
+        else:
+            sel.append((para_idx, tok_idx, clean_word))
+            sel.sort(key=lambda x: x[1])
+            if len(sel) > 6:
+                sel.pop(0)
+        render_current_tab()
+
+    def lookup_selected_phrase(_):
+        if not state["selected_tokens"]:
+            show_snack("请先点击需要组成短语的单词")
+            return
+        para_idx = state["selected_tokens"][0][0]
+        first_tok_idx = state["selected_tokens"][0][1]
+        phrase = " ".join(x[2] for x in state["selected_tokens"])
+        page_text = state["pages"][state["current_page"]]
+        paras = [p.strip() for p in page_text.split("\n\n") if p.strip()]
+        raw_para = paras[para_idx] if para_idx < len(paras) else ""
+        ctx = extract_current_sentence(raw_para, first_tok_idx) if raw_para else ""
+        is_proper = all(w[0].isupper() for w in phrase.split() if w)
+        open_lookup_sheet(phrase, context_sentence=ctx, is_proper_noun=is_proper)
+
+    def build_reader_view() -> ft.Control:
+        if state["book_id"] is None or not state["pages"]:
+            return ft.Container(
+                expand=True,
+                alignment=ft.Alignment.CENTER,
+                content=ft.Text("请先在「书架」中选择一本书籍开始阅读。", color="#6B7280"),
+            )
+
+        cur_idx = state["current_page"]
+        total_pages = len(state["pages"])
+        page_text = state["pages"][cur_idx]
+        paragraphs = [p.strip() for p in page_text.split("\n\n") if p.strip()]
+
+        selected_set = {(p, t) for p, t, _ in state["selected_tokens"]}
+
         para_controls = []
-        if not paragraphs:
+        for p_idx, para in enumerate(paragraphs):
+            tokens = para.split(" ")
+            word_widgets = []
+            # 自然段首行视觉缩进
+            word_widgets.append(ft.Container(width=state["font_size"] * 1.4))
+
+            for t_idx, tok in enumerate(tokens):
+                if not tok:
+                    continue
+                is_sel = (p_idx, t_idx) in selected_set
+                word_widgets.append(
+                    ft.Container(
+                        on_click=lambda _, pi=p_idx, ti=t_idx, tk=tok, pt=para: handle_word_tap(
+                            pi, ti, tk, pt
+                        ),
+                        padding=ft.Padding.symmetric(horizontal=2, vertical=1),
+                        bgcolor="#DBEAFE" if is_sel else None,
+                        border_radius=4 if is_sel else 0,
+                        content=ft.Text(
+                            tok,
+                            size=state["font_size"],
+                            font_family="Georgia",
+                            color="#1D4ED8" if is_sel else "#1F2937",
+                        ),
+                    )
+                )
+
             para_controls.append(
                 ft.Container(
-                    padding=28,
-                    content=ft.Text(
-                        "本页未提取到可选中文字（可能是封面页或扫描版图片 PDF），请翻至下一页。",
-                        color=ft.Colors.GREY_600,
+                    padding=ft.Padding.only(bottom=14),
+                    content=ft.Row(
+                        wrap=True,
+                        spacing=3,
+                        run_spacing=4,
+                        controls=word_widgets,
                     ),
                 )
             )
-        else:
-            for para in paragraphs:
-                spans = []
-                for m in TOKEN_RE.finditer(para):
-                    word, other = m.group(1), m.group(2)
-                    if word:
-                        sent = extract_sentence(para, word)
 
-                        def make_tap_handler(w=word, s=sent):
-                            async def _handler(ev):
-                                await open_word_sheet(w, s)
-                            return _handler
+        def change_font(delta: int):
+            state["font_size"] = max(14, min(28, state["font_size"] + delta))
+            render_current_tab()
 
-                        spans.append(
-                            ft.TextSpan(
-                                text=word,
-                                style=ft.TextStyle(
-                                    size=state["font_size"],
-                                    color="#1F2328",
-                                    height=1.65,
-                                ),
-                                on_click=make_tap_handler(),
-                            )
-                        )
-                    else:
-                        spans.append(
-                            ft.TextSpan(
-                                text=other,
-                                style=ft.TextStyle(
-                                    size=state["font_size"],
-                                    color="#1F2328",
-                                    height=1.65,
-                                ),
-                            )
-                        )
-                para_controls.append(ft.Text(spans=spans))
+        def toggle_phrase_mode(_):
+            state["phrase_mode"] = not state["phrase_mode"]
+            state["selected_tokens"] = []
+            render_current_tab()
 
-        reader_scroll = ft.ListView(expand=True, spacing=14, controls=para_controls)
-        pager_bar = ft.Container(
-            padding=ft.Padding.only(top=8, bottom=4),
-            border=ft.Border.only(top=ft.BorderSide(1, "#E5E0D5")),
+        def turn_page(delta: int):
+            new_idx = state["current_page"] + delta
+            if 0 <= new_idx < total_pages:
+                state["current_page"] = new_idx
+                state["selected_tokens"] = []
+                save_book_progress()
+                render_current_tab()
+
+        phrase_bar = ft.Container(
+            visible=state["phrase_mode"],
+            padding=ft.Padding.symmetric(horizontal=16, vertical=8),
+            bgcolor="#EFF6FF",
+            border=ft.Border.only(bottom=ft.BorderSide(1, "#BFDBFE")),
             content=ft.Row(
                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                 controls=[
-                    ft.OutlinedButton(
-                        content="上一页",
-                        on_click=lambda e: page.run_task(turn_page, -1),
+                    ft.Text(
+                        "已选：" + " ".join(x[2] for x in state["selected_tokens"])
+                        if state["selected_tokens"]
+                        else "短语模式：依次点击多个单词组成词组",
+                        size=13,
+                        color="#1E40AF",
+                        expand=True,
+                        max_lines=1,
+                        overflow=ft.TextOverflow.ELLIPSIS,
                     ),
-                    ft.Text(f"第 {page_idx + 1} / {total_pages} 页", size=13, color=ft.Colors.GREY_700),
-                    ft.Button(
-                        content="下一页",
-                        bgcolor=ft.Colors.BLUE_700,
-                        color=ft.Colors.WHITE,
-                        on_click=lambda e: page.run_task(turn_page, 1),
+                    ft.Row(
+                        spacing=6,
+                        controls=[
+                            ft.TextButton(
+                                "清空",
+                                on_click=lambda _: (
+                                    state["selected_tokens"].clear(),
+                                    render_current_tab(),
+                                ),
+                            ),
+                            ft.FilledButton("查短语", on_click=lookup_selected_phrase),
+                        ],
                     ),
                 ],
             ),
         )
-        content_host.content = ft.Column(expand=True, controls=[reader_scroll, pager_bar])
-        page.update()
 
-    # --- 视图 3：个人单词本 ---
-    async def render_vocab_view():
-        state["tab"] = 2
-        nav_bar.selected_index = 2
-        vocab_list = storage.list_vocab(state["vocab_kw"])
-        header_title.value = f"我的单词本 ({len(vocab_list)})"
-        header_action.controls = []
-
-        async def on_search_change(e):
-            state["vocab_kw"] = e.control.value or ""
-            await render_vocab_view()
-
-        search_input = ft.TextField(
-            value=state["vocab_kw"],
-            hint_text="搜索单词、释义或书名...",
-            prefix_icon=ft.Icons.SEARCH,
-            bgcolor=ft.Colors.WHITE,
-            border_radius=10,
-            dense=True,
-            on_submit=on_search_change,
-        )
-
-        items = []
-        if not vocab_list:
-            items.append(
+        return ft.Column(
+            expand=True,
+            spacing=0,
+            controls=[
+                # 顶部阅读工具栏
                 ft.Container(
-                    padding=32,
-                    alignment=ft.Alignment(0, 0),
-                    content=ft.Text("暂无生词记录，阅读时点中单词即可加入。", color=ft.Colors.GREY_600),
-                )
-            )
-        else:
-            for v in vocab_list:
-                async def on_remove(ev, w=v["word"]):
-                    storage.remove_word(w)
-                    toast(f"已移出 {w}")
-                    await render_vocab_view()
-
-                card_body = [
-                    ft.Row(
+                    padding=ft.Padding.only(left=14, right=14, top=50, bottom=10),
+                    bgcolor="#FFFFFF",
+                    border=ft.Border.only(bottom=ft.BorderSide(1, "#E5E7EB")),
+                    content=ft.Row(
                         alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                         controls=[
+                            ft.Text(
+                                state["book_title"],
+                                size=15,
+                                weight=ft.FontWeight.BOLD,
+                                expand=True,
+                                max_lines=1,
+                                overflow=ft.TextOverflow.ELLIPSIS,
+                            ),
                             ft.Row(
-                                spacing=8,
+                                spacing=4,
                                 controls=[
-                                    ft.Text(v["word"], size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE_800),
-                                    ft.Text(
-                                        f"/{v['phonetic']}/" if v.get("phonetic") else "",
-                                        size=13,
-                                        color=ft.Colors.GREY_600,
+                                    ft.OutlinedButton(
+                                        "短语" if not state["phrase_mode"] else "短语✓",
+                                        style=ft.ButtonStyle(
+                                            bgcolor="#DBEAFE" if state["phrase_mode"] else None,
+                                            padding=ft.Padding.symmetric(horizontal=10),
+                                        ),
+                                        on_click=toggle_phrase_mode,
+                                    ),
+                                    ft.OutlinedButton(
+                                        "A-",
+                                        style=ft.ButtonStyle(
+                                            padding=ft.Padding.symmetric(horizontal=10)
+                                        ),
+                                        on_click=lambda _: change_font(-2),
+                                    ),
+                                    ft.OutlinedButton(
+                                        "A+",
+                                        style=ft.ButtonStyle(
+                                            padding=ft.Padding.symmetric(horizontal=10)
+                                        ),
+                                        on_click=lambda _: change_font(2),
                                     ),
                                 ],
                             ),
-                            ft.IconButton(
-                                icon=ft.Icons.DELETE_OUTLINE,
-                                icon_color=ft.Colors.RED_600,
-                                on_click=on_remove,
+                        ],
+                    ),
+                ),
+                phrase_bar,
+                # 正文阅读区（改用 Column 滚动容器，避免 ListView 高度塌陷）
+                ft.Container(
+                    expand=True,
+                    padding=ft.Padding.symmetric(horizontal=22, vertical=18),
+                    content=ft.Column(
+                        scroll=ft.ScrollMode.AUTO,
+                        controls=para_controls
+                        if para_controls
+                        else [ft.Text("（本页无文本内容，请点击下一页）", color="#6B7280")],
+                    ),
+                ),
+                # 底部翻页栏
+                ft.Container(
+                    padding=ft.Padding.symmetric(horizontal=16, vertical=10),
+                    bgcolor="#FFFFFF",
+                    border=ft.Border.only(top=ft.BorderSide(1, "#E5E7EB")),
+                    content=ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        controls=[
+                            ft.OutlinedButton(
+                                "上一页",
+                                disabled=(cur_idx == 0),
+                                on_click=lambda _: turn_page(-1),
+                            ),
+                            ft.Text(f"第 {cur_idx + 1} / {total_pages} 页", size=13, color="#4B5563"),
+                            ft.FilledButton(
+                                "下一页",
+                                disabled=(cur_idx >= total_pages - 1),
+                                on_click=lambda _: turn_page(1),
                             ),
                         ],
                     ),
-                    ft.Text(v.get("translation") or "", size=14),
-                ]
-                if v.get("sentence"):
-                    card_body.append(
-                        ft.Container(
-                            bgcolor="#F6F4EE",
-                            border_radius=8,
-                            padding=8,
-                            content=ft.Text(f"“{v['sentence']}”", size=12, italic=True, color=ft.Colors.GREY_700),
-                        )
-                    )
-                card_body.append(
-                    ft.Text(
-                        f"来源：{v.get('book_title') or '未知'} · {v['created_at']}",
-                        size=11,
-                        color=ft.Colors.GREY_500,
-                    )
-                )
-                items.append(
-                    ft.Container(
-                        bgcolor=ft.Colors.WHITE,
-                        border=ft.Border.all(1, "#E5E0D5"),
-                        border_radius=12,
-                        padding=14,
-                        content=ft.Column(spacing=6, controls=card_body),
-                    )
-                )
-
-        content_host.content = ft.Column(
-            expand=True,
-            spacing=10,
-            controls=[search_input, ft.ListView(expand=True, spacing=10, controls=items)],
+                ),
+            ],
         )
-        page.update()
 
-    # --- 底部导航栏 ---
-    async def on_nav_change(e):
-        idx = e.control.selected_index
-        if idx == 0:
-            await render_books_view()
-        elif idx == 1:
-            await render_reader_view()
+    # -------------------------------------------------------------------------
+    # 视图 3：单词本（支持点击发音与删除）
+    # -------------------------------------------------------------------------
+    def build_vocab_view() -> ft.Control:
+        with sqlite3.connect(VOCAB_DB_PATH) as conn:
+            rows = conn.execute(
+                "SELECT id, word, phonetic, translation, added_at FROM vocab ORDER BY id DESC"
+            ).fetchall()
+
+        def del_vocab(vid: int):
+            with sqlite3.connect(VOCAB_DB_PATH) as conn:
+                conn.execute("DELETE FROM vocab WHERE id = ?", (vid,))
+                conn.commit()
+            render_current_tab()
+
+        cards = []
+        if not rows:
+            cards.append(
+                ft.Container(
+                    padding=40,
+                    alignment=ft.Alignment.CENTER,
+                    content=ft.Text("单词本为空，阅读时点击单词即可收藏。", color="#6B7280"),
+                )
+            )
         else:
-            await render_vocab_view()
+            for vid, word, phonetic, trans, added_at in rows:
+                cards.append(
+                    ft.Card(
+                        bgcolor="#FFFFFF",
+                        elevation=1,
+                        content=ft.Container(
+                            padding=12,
+                            content=ft.Column(
+                                spacing=4,
+                                controls=[
+                                    ft.Row(
+                                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                        controls=[
+                                            ft.Row(
+                                                spacing=6,
+                                                controls=[
+                                                    ft.Text(word, size=16, weight=ft.FontWeight.BOLD),
+                                                    ft.IconButton(
+                                                        ft.Icons.VOLUME_UP,
+                                                        icon_size=18,
+                                                        icon_color="#2563EB",
+                                                        on_click=lambda _, w=word: play_pronunciation(w),
+                                                    ),
+                                                ],
+                                            ),
+                                            ft.IconButton(
+                                                ft.Icons.DELETE_OUTLINE,
+                                                icon_size=18,
+                                                icon_color="#9CA3AF",
+                                                on_click=lambda _, i=vid: del_vocab(i),
+                                            ),
+                                        ],
+                                    ),
+                                    ft.Text(f"[{phonetic}]", size=12, color="#6B7280")
+                                    if phonetic
+                                    else ft.Container(),
+                                    ft.Text(trans or "", size=14, color="#374151"),
+                                ],
+                            ),
+                        ),
+                    )
+                )
+
+        return ft.Column(
+            expand=True,
+            controls=[
+                ft.Container(
+                    padding=ft.Padding.only(left=16, right=16, top=52, bottom=12),
+                    bgcolor="#FFFFFF",
+                    border=ft.Border.only(bottom=ft.BorderSide(1, "#E5E7EB")),
+                    content=ft.Text(f"单词本（{len(rows)}）", size=20, weight=ft.FontWeight.BOLD),
+                ),
+                ft.ListView(expand=True, padding=16, spacing=10, controls=cards),
+            ],
+        )
+
+    # -------------------------------------------------------------------------
+    # 底部导航与页面容器
+    # -------------------------------------------------------------------------
+    content_host = ft.Container(expand=True)
+
+    def on_nav_change(e):
+        state["tab"] = e.control.selected_index
+        render_current_tab()
 
     nav_bar = ft.NavigationBar(
-        bgcolor=ft.Colors.WHITE,
         selected_index=0,
+        bgcolor="#FFFFFF",
         on_change=on_nav_change,
         destinations=[
-            ft.NavigationBarDestination(icon=ft.Icons.MENU_BOOK, label="书架"),
-            ft.NavigationBarDestination(icon=ft.Icons.CHROME_READER_MODE, label="阅读"),
-            ft.NavigationBarDestination(icon=ft.Icons.BOOKMARK_BORDER, label="单词本"),
+            ft.NavigationBarDestination(icon=ft.Icons.BOOK_OUTLINED, selected_icon=ft.Icons.BOOK, label="书架"),
+            ft.NavigationBarDestination(icon=ft.Icons.CHROME_READER_MODE_OUTLINED, selected_icon=ft.Icons.CHROME_READER_MODE, label="阅读"),
+            ft.NavigationBarDestination(icon=ft.Icons.BOOKMARK_BORDER, selected_icon=ft.Icons.BOOKMARK, label="单词本"),
         ],
     )
 
-    top_bar = ft.Container(
-        bgcolor=ft.Colors.WHITE,
-        padding=ft.Padding.symmetric(horizontal=14, vertical=10),
-        border=ft.Border.only(bottom=ft.BorderSide(1, "#E5E0D5")),
-        content=ft.Row(controls=[header_title, header_action]),
-    )
+    def render_current_tab():
+        if state["tab"] == 0:
+            content_host.content = build_shelf_view()
+        elif state["tab"] == 1:
+            content_host.content = build_reader_view()
+        else:
+            content_host.content = build_vocab_view()
+        page.update()
 
-    page.add(
-        ft.SafeArea(
-            expand=True,
-            content=ft.Column(
-                expand=True,
-                spacing=0,
-                controls=[top_bar, content_host],
-            ),
-        )
-    )
-    page.navigation_bar = nav_bar
-
-    if not dictionary.has_offline_db():
-        toast("未检测到 dict.db，当前启用在线测试查词")
-    await render_books_view()
+    page.add(ft.Column(expand=True, spacing=0, controls=[content_host, nav_bar]))
+    render_current_tab()
 
 
 if __name__ == "__main__":
