@@ -1,4 +1,6 @@
 import os
+import sys
+import ctypes
 import re
 import json
 import sqlite3
@@ -100,7 +102,7 @@ def extract_current_sentence(para_text: str, tok_idx: int) -> str:
 
 
 # =============================================================================
-# 3. PDF 清洗提取：过滤页眉页脚 + 还原自然段 + 拼接断词 + 空白页兜底
+# 3. PDF 清洗提取：过滤页眉页脚 + 首字下沉归位 + 还原自然段 + 拼接断词 + 空白页兜底
 # =============================================================================
 def extract_clean_pdf_pages(
     pdf_path: str,
@@ -265,6 +267,7 @@ def extract_clean_pdf_pages(
 
     return cleaned_pages
 
+
 # =============================================================================
 # 4. 词典与翻译引擎：离线 ECDICT + 词形还原 + 短语/专有名词/整句在线兜底
 # =============================================================================
@@ -289,7 +292,7 @@ class DictionaryEngine:
                         "word": row[0],
                         "phonetic": (row[1] or "").strip(),
                         "definition": (row[2] or "").strip(),
-                        "translation": (row[3] or "").strip(),
+                        "translation": (row[3] or "").replace("\\n", "\n").strip(),
                         "source": "离线词典",
                     }
         except Exception:
@@ -322,24 +325,69 @@ class DictionaryEngine:
         definition = ""
         translation = ""
 
-        # 1) 翻译接口：支持多词短语、生僻词与地名/人名
+        # 1) 优先查有道词典完整释义接口（返回全部词性与所有中文意思 + 音标）
         try:
-            url = (
-                "https://api.mymemory.translated.net/get?q="
-                + urllib.parse.quote(term)
-                + "&langpair=en|zh-CN"
-            )
-            req = urllib.request.Request(url, headers={"User-Agent": "EnglishReader/1.0"})
+            yd_url = "https://dict.youdao.com/jsonapi?q=" + urllib.parse.quote(term)
+            req = urllib.request.Request(yd_url, headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(req, timeout=5) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                trans = data.get("responseData", {}).get("translatedText", "")
-                if trans and trans.lower() != term.lower():
-                    translation = trans.strip()
+                ec_words = data.get("ec", {}).get("word", [])
+                if ec_words:
+                    w0 = ec_words[0]
+                    phonetic = (w0.get("usphone") or w0.get("ukphone") or "").strip()
+                    meanings = []
+                    for tr_item in w0.get("trs", []):
+                        for tr in tr_item.get("tr", []):
+                            i_list = tr.get("l", {}).get("i", [])
+                            if i_list and isinstance(i_list[0], str):
+                                meanings.append(i_list[0].strip())
+                    if meanings:
+                        translation = "\n".join(meanings)
         except Exception:
             pass
 
-        # 2) 单词或专有名词补充音标/英文释义
-        if " " not in term:
+        # 2) 有道 suggest 接口兜底（同样包含多词性全量中文释义）
+        if not translation:
+            try:
+                sug_url = (
+                    "https://dict.youdao.com/suggest?num=1&ver=3.0&doctype=json&cache=false&le=en&q="
+                    + urllib.parse.quote(term)
+                )
+                req = urllib.request.Request(sug_url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    sdata = json.loads(resp.read().decode("utf-8"))
+                    entries = sdata.get("data", {}).get("entries", [])
+                    if entries and entries[0].get("entry", "").lower() == term.lower():
+                        explain = (entries[0].get("explain") or "").strip()
+                        if explain:
+                            # 按词性前缀自动换行，方便阅读
+                            translation = re.sub(
+                                r"\s+(?=(?:n|v|vt|vi|adj|adv|prep|conj|pron|art|int|num)\.)",
+                                "\n",
+                                explain,
+                            )
+            except Exception:
+                pass
+
+        # 3) 最终兜底：MyMemory 翻译（适合多词短语或生僻地名/人名）
+        if not translation:
+            try:
+                url = (
+                    "https://api.mymemory.translated.net/get?q="
+                    + urllib.parse.quote(term)
+                    + "&langpair=en|zh-CN"
+                )
+                req = urllib.request.Request(url, headers={"User-Agent": "EnglishReader/1.0"})
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    trans = data.get("responseData", {}).get("translatedText", "")
+                    if trans and trans.lower() != term.lower():
+                        translation = trans.strip()
+            except Exception:
+                pass
+
+        # 4) 单词补充音标/英文释义（若上面未拿到音标）
+        if " " not in term and (not phonetic or not definition):
             try:
                 url = "https://api.dictionaryapi.dev/api/v2/entries/en/" + urllib.parse.quote(term)
                 req = urllib.request.Request(url, headers={"User-Agent": "EnglishReader/1.0"})
@@ -347,12 +395,13 @@ class DictionaryEngine:
                     arr = json.loads(resp.read().decode("utf-8"))
                     if isinstance(arr, list) and arr:
                         entry = arr[0]
-                        phonetic = (entry.get("phonetic") or "").strip("/")
                         if not phonetic:
-                            for p in entry.get("phonetics", []):
-                                if p.get("text"):
-                                    phonetic = p["text"].strip("/")
-                                    break
+                            phonetic = (entry.get("phonetic") or "").strip("/")
+                            if not phonetic:
+                                for p in entry.get("phonetics", []):
+                                    if p.get("text"):
+                                        phonetic = p["text"].strip("/")
+                                        break
                         meanings = entry.get("meanings", [])
                         defs = []
                         for m in meanings[:2]:
@@ -363,7 +412,7 @@ class DictionaryEngine:
             except Exception:
                 pass
 
-        # 3) 专有名词/地名背景简介（Wikipedia 摘要兜底）
+        # 5) 专有名词/地名背景简介（Wikipedia 摘要兜底）
         if is_proper_noun and not definition:
             try:
                 wiki_url = (
@@ -379,7 +428,7 @@ class DictionaryEngine:
             except Exception:
                 pass
 
-        tag = "专有名词/地名" if is_proper_noun else ("短语/词组" if " " in term else "在线查词")
+        tag = "专有名词/地名" if is_proper_noun else ("短语/词组" if " " in term else "在线词典")
         return {
             "word": term,
             "phonetic": phonetic,
@@ -467,18 +516,21 @@ def main(page: ft.Page):
         "selected_tokens": [],  # [(para_idx, tok_idx, clean_word)]
     }
 
-    # 音频播放与链接打开服务（兼容 Flet 1.x）
-    audio_player = None
-    try:
-        if hasattr(ft, "Audio"):
-            audio_player = ft.Audio(src="", autoplay=False)
-            page.overlay.append(audio_player)
-    except Exception:
-        audio_player = None
+    # 语音缓存目录与链接打开服务
+    tts_cache_dir = STORAGE_ROOT / "tts_cache"
+    tts_cache_dir.mkdir(parents=True, exist_ok=True)
 
     url_launcher = ft.UrlLauncher() if hasattr(ft, "UrlLauncher") else None
     if url_launcher is not None:
         page.services.append(url_launcher)
+
+    def _play_mp3_windows(mp3_path: str):
+        """调用 Windows 系统自带 winmm.dll 静默播放 MP3，不跳转浏览器"""
+        mci = ctypes.windll.winmm.mciSendStringW
+        alias = "er_tts"
+        mci(f"close {alias}", None, 0, None)
+        mci(f'open "{mp3_path}" type mpegvideo alias {alias}', None, 0, None)
+        mci(f"play {alias}", None, 0, None)
 
     def play_pronunciation(text: str, accent: int = 2):
         """accent=2 美音, accent=1 英音"""
@@ -486,25 +538,35 @@ def main(page: ft.Page):
         if not clean:
             return
         tts_url = (
-                "https://dict.youdao.com/dictvoice?audio="
-                + urllib.parse.quote(clean)
-                + f"&type={accent}"
+            "https://dict.youdao.com/dictvoice?audio="
+            + urllib.parse.quote(clean)
+            + f"&type={accent}"
         )
-        if audio_player is not None:
-            try:
-                audio_player.src = tts_url
-                audio_player.update()
-                audio_player.play()
-                return
-            except Exception:
-                pass
+
+        # Windows 端：后台下载并静默播放（支持本地缓存，重复点击秒播）
+        if sys.platform == "win32":
+            def _worker():
+                safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", clean.lower())[:40]
+                mp3_file = tts_cache_dir / f"{accent}_{safe_name}.mp3"
+                try:
+                    if not mp3_file.exists() or mp3_file.stat().st_size == 0:
+                        req = urllib.request.Request(
+                            tts_url, headers={"User-Agent": "EnglishReader/1.0"}
+                        )
+                        with urllib.request.urlopen(req, timeout=5) as resp:
+                            mp3_file.write_bytes(resp.read())
+                    _play_mp3_windows(str(mp3_file))
+                except Exception:
+                    pass
+
+            threading.Thread(target=_worker, daemon=True).start()
+            return
+
+        # iOS / 其他平台兜底
         if url_launcher is not None:
             page.run_task(url_launcher.launch_url, tts_url)
         elif hasattr(page, "launch_url"):
             page.launch_url(tts_url)
-        else:
-            import webbrowser
-            webbrowser.open(tts_url)
 
     def show_snack(msg: str):
         sb = ft.SnackBar(ft.Text(msg), duration=2000)
@@ -616,14 +678,6 @@ def main(page: ft.Page):
                 on_click=lambda _: play_pronunciation(term, accent=1),
             ),
         ]
-
-        phonetic_row_controls.append(
-            ft.TextButton(
-                "英音",
-                icon=ft.Icons.RECORD_VOICE_OVER,
-                on_click=lambda _: play_pronunciation(term, accent=1),
-            )
-        )
 
         body_controls = [
             ft.Row(
